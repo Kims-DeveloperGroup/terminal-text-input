@@ -20,6 +20,10 @@ use cell coordinates and may include display-only spacing for one composing
 Hangul syllable. Display rows are suitable for rendering. Access `field.text`
 to submit the source.
 
+Use `joined_emoji=True` for a terminal that displays a joined emoji sequence
+as a single glyph. Give the same setting to `editor_display_width` when
+measuring those rows. Cursor placement is an independent option.
+
 `edit_line`, `input_text_units` and `project_input_text` provide the Story
 shell's existing single-line behavior for callers that store immutable input
 state. This includes its control escaping and cursor alignment.

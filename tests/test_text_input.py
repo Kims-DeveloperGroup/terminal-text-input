@@ -1,13 +1,16 @@
 import unittest
 from unicodedata import east_asian_width
+from unittest.mock import patch
 
 from terminal_text_input import (
     TextInput,
     document_line_count,
     edit_line,
+    editor_display_width,
     input_text_units,
     project_input_text,
 )
+from terminal_text_input import editor as editor_module
 
 
 class ShellTextInputTests(unittest.TestCase):
@@ -140,3 +143,66 @@ class EditorTextInputTests(unittest.TestCase):
         self.assertTrue(prefix.startswith("2 >"))
         self.assertEqual(column, sum(2 if east_asian_width(character) in "WF" else 1 for character in prefix))
         self.assertEqual((editor.text, editor.cursor, editor.line_index()), (source, 5, 1))
+
+    def test_visible_replacements_and_unpaired_modifiers_occupy_separate_cells(self) -> None:
+        source = "가\u200c"
+        editor = TextInput(source)
+        narrow = editor.render(4, 1, native_caret=True)
+        self.assertEqual((narrow.rows, narrow.cursor), (("\u3000",), (0, 0)))
+        wider = editor.render(5, 1, native_caret=True)
+        self.assertEqual((wider.rows, wider.cursor), (("\u3000가�",), (0, 0)))
+        self.assertEqual(editor_display_width(wider.rows[0]), 5)
+        editor.move("right")
+        end = editor.render(5, 1, native_caret=True)
+        self.assertEqual((end.rows, end.cursor), (("가�",), (0, 3)))
+        self.assertEqual((editor.text, editor.cursor), (source, 2))
+
+        # Replacement separates the emoji from the following control's display glyph.
+        emoji = TextInput("👍🏽\u200c", 3).render(5, 1, native_caret=True)
+        self.assertEqual((emoji.rows, emoji.cursor), (("👍🏽�",), (0, 3)))
+        self.assertEqual(editor_display_width("가🏽"), 4)
+        self.assertEqual(editor_display_width("ᄀ난"), 2)
+
+    def test_enter_adds_a_line_break_next_to_mixed_line_endings(self) -> None:
+        at_end = TextInput("a\nb\r", 4)
+        at_end.newline()
+        self.assertEqual((at_end.text, at_end.cursor), ("a\nb\r\r\n", 6))
+
+        before_selection = TextInput("a\rb\nc", 1)
+        before_selection.anchor = 3
+        before_selection.newline()
+        self.assertEqual((before_selection.text, before_selection.cursor), ("a\r\n\nc", 3))
+
+        with_inserted_text = TextInput("a\n", 0)
+        with_inserted_text.newline("b\r")
+        self.assertEqual((with_inserted_text.text, with_inserted_text.cursor), ("b\r\r\na\n", 4))
+
+    def test_tall_view_reuses_every_visible_line_projection(self) -> None:
+        editor = TextInput("\n".join(f"{row}가" for row in range(80)))
+        with patch.object(editor_module, "_LineProjection", wraps=editor_module._LineProjection) as projection:
+            editor.render(20, 80)
+            self.assertEqual(projection.call_count, 80)
+            editor.move("right")
+            editor.render(20, 80)
+            self.assertEqual(projection.call_count, 80)
+
+    def test_joined_emoji_is_a_display_option_independent_of_the_hardware_caret(self) -> None:
+        emoji = "👩\u200d🚀"
+        editor = TextInput(emoji, len(emoji))
+        self.assertEqual(editor_display_width(emoji), 4)
+        self.assertEqual(editor_display_width(emoji, joined_emoji=True), 2)
+        self.assertEqual(editor.render(10, 1, native_caret=True).cursor, (0, 4))
+        self.assertEqual(editor.render(10, 1, native_caret=True, joined_emoji=True).cursor, (0, 2))
+        self.assertEqual(editor.render(3, 1, joined_emoji=True).rows, (emoji + "▏",))
+
+    def test_setting_cursor_resets_preferred_column_for_vertical_movement(self) -> None:
+        editor = TextInput("abcd\nx\nuvwx", 4)
+        editor.move("down")
+        self.assertEqual(editor.cursor, 6)
+        editor.move("down")
+        self.assertEqual(editor.cursor, 11)
+
+        editor.cursor = 1
+        editor.move("down")
+        editor.move("down")
+        self.assertEqual(editor.cursor, 8)

@@ -20,7 +20,7 @@ _EMOJI = regex.compile(r"\p{Emoji}")
 _MARKS = {"Mn", "Mc", "Me", "Cf"}
 _CONTROLS = {"Cc", "Cf", "Cs"}
 _VERTICAL_STEP = {"up": -1, "down": 1, "page_up": -1, "page_down": 1}
-_MAX_CACHED_LINES = 64
+_OFFSCREEN_CACHED_LINES = 64
 
 
 def document_line_count(text: str) -> int:
@@ -37,7 +37,16 @@ def _component_width(grapheme: str) -> int:
     modifiers = sum("🏻" <= char <= "🏿" for char in normalized)
     if not bases:
         return 2 * modifiers
-    cells = sum(2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1 for char in bases)
+    cells = hangul_cells = 0
+    for char in bases:
+        width = 2 if unicodedata.east_asian_width(char) in {"F", "W"} else 1
+        if hangul_kind(char) is None:
+            cells += width
+        else:
+            hangul_cells += width
+    # Conjoining Hangul bases share a syllable's cells. A visible character
+    # or unsupported emoji modifier beside them retains its own width.
+    cells += min(2, hangul_cells)
     base = bases[0]
     if (
         ("\ufe0f" in grapheme and _EMOJI.fullmatch(base))
@@ -51,7 +60,7 @@ def _component_width(grapheme: str) -> int:
     return cells + 2 * modifiers
 
 
-def _width(grapheme: str, native_caret: bool) -> int:
+def _width(grapheme: str, joined_emoji: bool) -> int:
     if len(grapheme) == 1:
         char = grapheme[0]
         if " " <= char <= "~":
@@ -60,17 +69,14 @@ def _width(grapheme: str, native_caret: bool) -> int:
             return 2
     parts = grapheme.split("\u200d")
     cells = tuple(_component_width(part) for part in parts)
-    if native_caret and len(parts) > 1 and all(_PICTOGRAPH.match(part) for part in parts):
+    if joined_emoji and len(parts) > 1 and all(_PICTOGRAPH.match(part) for part in parts):
         return max(cells)
-    total = sum(cells)
-    if any(hangul_kind(char) is not None for char in grapheme):
-        return min(2, total)
-    return total
+    return sum(cells)
 
 
-def editor_display_width(text: str, *, native_caret: bool = False) -> int:
-    """Measure already-printable text in the editor's terminal cells."""
-    return sum(_width(match.group(), native_caret) for match in _GRAPHEME.finditer(text))
+def editor_display_width(text: str, *, joined_emoji: bool = False) -> int:
+    """Measure printable text, optionally using one glyph for joined emoji."""
+    return sum(_width(match.group(), joined_emoji) for match in _GRAPHEME.finditer(text))
 
 
 def _printable(grapheme: str) -> str:
@@ -105,18 +111,25 @@ class _LineProjection:
     def __post_init__(self) -> None:
         self.offsets = (0, *(match.end() for match in _GRAPHEME.finditer(self.source)))
 
-    def cells(self, native_caret: bool) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    def cells(self, joined_emoji: bool) -> tuple[tuple[str, ...], tuple[int, ...]]:
         if self.display is None:
             self.display = tuple(
                 _printable(self.source[left:right])
                 for left, right in zip(self.offsets, self.offsets[1:])
             )
-        if native_caret not in self.widths:
+        if joined_emoji not in self.widths:
             columns = [0]
             for unit in self.display:
-                columns.append(columns[-1] + (4 if unit == "    " else _width(unit, native_caret)))
-            self.widths[native_caret] = tuple(columns)
-        return self.display, self.widths[native_caret]
+                if unit == "    ":
+                    cells = 4
+                elif "�" in unit:
+                    # Replacing a control can split a source cluster into several display clusters.
+                    cells = editor_display_width(unit, joined_emoji=joined_emoji)
+                else:
+                    cells = _width(unit, joined_emoji)
+                columns.append(columns[-1] + cells)
+            self.widths[joined_emoji] = tuple(columns)
+        return self.display, self.widths[joined_emoji]
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,15 +197,16 @@ class TextInput:
         self._multiline = multiline
         self._validate_text(text)
         self._text = text
+        self._preferred_column: int | None = None
         self.cursor = cursor
         self.anchor: int | None = None
         self._first_line = 0
         self._horizontal = 0
         self._content_width = 0
-        self._preferred_column: int | None = None
         self._lines: list[tuple[int, int, str]] = []
         self._starts: list[int] = []
         self._projected: OrderedDict[int, _LineProjection] = OrderedDict()
+        self._cache_limit = _OFFSCREEN_CACHED_LINES
 
     @property
     def text(self) -> str:
@@ -207,6 +221,7 @@ class TextInput:
         if type(offset) is not int or not 0 <= offset <= len(self._text):
             raise ValueError("cursor must be a source offset")
         self._cursor = offset
+        self._preferred_column = None
 
     @property
     def selection(self) -> tuple[int, int] | None:
@@ -235,14 +250,17 @@ class TextInput:
         elif not value:
             self.cursor = self._boundary(self.cursor, 1)
         self.anchor = None
-        self._preferred_column = None
 
     def newline(self, text: str = "") -> None:
-        selection = self.selection
-        position = self.cursor if selection is None else selection[0]
+        start, stop = self.selection or (self.cursor, self.cursor)
         lines = self._indexed_lines()
-        _, _, ending = lines[self._line_at(position)]
+        _, _, ending = lines[self._line_at(start)]
         preferred = ending or next((line[2] for line in lines if line[2]), "\n")
+        left = text[-1:] or self._text[max(0, start - 1):start]
+        right = self._text[stop:stop + 1]
+        if (left == "\r" and preferred == "\n") or (preferred == "\r" and right == "\n"):
+            # Ensure Enter contributes a distinct break next to a lone CR or LF.
+            preferred = "\r\n"
         self.replace_selection(text + preferred)
 
     def delete(self, backwards: bool) -> None:
@@ -256,13 +274,11 @@ class TextInput:
             self.anchor = None
         if key in {"left", "right"}:
             self.cursor = self._adjacent(-1 if key == "left" else 1)
-            self._preferred_column = None
         elif key in _VERTICAL_STEP:
             self._move_vertical(_VERTICAL_STEP[key] * (page if key.startswith("page_") else 1))
         elif key in {"home", "ctrl_a", "end", "ctrl_e"}:
             start, end, _ = self._indexed_lines()[self.line_index()]
             self.cursor = start if key in {"home", "ctrl_a"} else end
-            self._preferred_column = None
         else:
             raise ValueError("unknown movement key")
         if selecting and self.anchor is None and self.cursor != origin:
@@ -282,11 +298,13 @@ class TextInput:
 
     def render(
         self, width: int, height: int, *, native_caret: bool = False, line_numbers: bool = False,
+        joined_emoji: bool = False,
     ) -> TextInputView:
         """Project the visible field without changing source text or offsets."""
         if width < 1 or height < 1:
             raise ValueError("input viewport dimensions must be positive")
         lines = self._indexed_lines()
+        self._cache_limit = min(height, len(lines)) + _OFFSCREEN_CACHED_LINES
         current = self.line_index()
         self._first_line = min(max(0, self._first_line, current - height + 1), current)
         number_width = len(str(len(lines)))
@@ -299,7 +317,7 @@ class TextInput:
 
         start, _, ending = lines[current]
         focused = self._projection(current)
-        units, columns = focused.cells(native_caret)
+        units, columns = focused.cells(joined_emoji)
         markers = _selection_markers(focused.offsets, start, ending, selection)
         visible, cursor_column = self._focused_row(
             focused.offsets, units, columns, markers, self.cursor - start, content_width, native_caret,
@@ -311,7 +329,7 @@ class TextInput:
             else:
                 start, _, ending = lines[index]
                 projection = self._projection(index)
-                units, columns = projection.cells(native_caret)
+                units, columns = projection.cells(joined_emoji)
                 markers = _selection_markers(projection.offsets, start, ending, selection)
                 row = _visible_row(units, columns, markers, self._horizontal, content_width)
             prefix = f"{index + 1:>{number_width}} {'>' if index == current else ' '}" if prefix_width else ""
@@ -391,10 +409,10 @@ class TextInput:
             start, stop, _ = self._indexed_lines()[line]
             projection = _LineProjection(self._text[start:stop])
             self._projected[line] = projection
-            if len(self._projected) > _MAX_CACHED_LINES:
-                self._projected.popitem(last=False)
         else:
             self._projected.move_to_end(line)
+        while len(self._projected) > self._cache_limit:
+            self._projected.popitem(last=False)
         return projection
 
     def _boundary(self, position: int, delta: int) -> int:
@@ -431,4 +449,4 @@ class TextInput:
             self._preferred_column = bisect_right(offsets, self.cursor - lines[current][0]) - 1
         target = min(max(0, current + step), len(lines) - 1)
         offsets = self._projection(target).offsets
-        self.cursor = lines[target][0] + offsets[min(self._preferred_column, len(offsets) - 1)]
+        self._cursor = lines[target][0] + offsets[min(self._preferred_column, len(offsets) - 1)]
