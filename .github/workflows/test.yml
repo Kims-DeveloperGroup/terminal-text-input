@@ -1,0 +1,23 @@
+name: Package validation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@v10.2.0
+      - run: uv sync --locked --python 3.11
+      - run: uv run --locked python -m unittest discover -s tests
+      - run: uv build --wheel
