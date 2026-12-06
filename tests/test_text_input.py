@@ -259,6 +259,38 @@ class EditorTextInputTests(unittest.TestCase):
         updated = editor.render(11, 1, native_caret=True, joined_emoji=True)
         self.assertEqual((updated.rows, updated.cursor), (("xx한e\u0301👩\u200d🚀\u3000라",), (0, 7)))
 
+    def test_early_selection_keeps_bounded_projection_and_exact_markers(self) -> None:
+        editor = TextInput("한가나다" + "x" * 9000)
+        editor.move("right", selecting=True)
+        with patch.object(editor_module, "_LineProjection", wraps=editor_module._LineProjection) as projection:
+            frame = editor.render(9, 1, native_caret=True)
+            self.assertEqual((frame.rows, frame.cursor), (("⟦한⟧\u3000가",), (0, 4)))
+            self.assertEqual(editor.selection, (0, 3))
+            editor.cursor = 0
+            editor.anchor = 200
+            frame = editor.render(9, 1, native_caret=True)
+            self.assertEqual((frame.rows, frame.cursor), (("⟦\u3000한가나",), (0, 1)))
+            self.assertEqual(editor.selection, (0, 200))
+            projection.assert_not_called()
+
+    def test_large_complete_grapheme_does_not_force_projection_of_its_full_suffix(self) -> None:
+        grapheme = "e" + "\u0301" * 5000
+        editor = TextInput(grapheme + "abcdef" + "x" * 9000)
+        with patch.object(editor_module, "_LineProjection", wraps=editor_module._LineProjection) as projection:
+            frame = editor.render(8, 1, native_caret=True)
+            self.assertEqual((frame.rows, frame.cursor), (("\u3000" + grapheme + "abcde",), (0, 0)))
+            projection.assert_not_called()
+
+    def test_shrinking_tall_view_keeps_the_focused_long_line_cached(self) -> None:
+        long_line = "가나" * 4000
+        editor = TextInput(long_line + "\n" + "\n".join(str(row) for row in range(79)), len(long_line))
+        with patch.object(editor_module, "_LineProjection", wraps=editor_module._LineProjection) as projection:
+            tall = editor.render(20, 80, native_caret=True)
+            self.assertEqual(projection.call_count, 80)
+            short = editor.render(20, 1, native_caret=True)
+            self.assertEqual(projection.call_count, 80)
+            self.assertEqual((short.rows, short.cursor), (tall.rows[:1], tall.cursor))
+
     def test_restore_viewport_discards_scroll_changes_from_a_rejected_render(self) -> None:
         from terminal_text_input import TextInputViewport
 

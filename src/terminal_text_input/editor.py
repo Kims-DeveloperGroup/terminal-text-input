@@ -7,6 +7,7 @@ import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from itertools import islice
 
 import regex
 
@@ -129,17 +130,18 @@ _DisplayProjection = tuple[tuple[int, ...], tuple[str, ...], tuple[int, ...]]
 
 
 def _bounded_projection(
-    text: str, start: int, stop: int, right: int, caret: int | None, joined_emoji: bool,
+    text: str, start: int, stop: int, right: int, caret: int | None,
+    selection_end: int, joined_emoji: bool,
 ) -> _DisplayProjection | None:
     """Project complete source graphemes through the first off-screen glyph."""
     offsets = [0]
     display: list[str] = []
     columns = [0]
     right_edge = right if caret is None else None
-    for match in _GRAPHEME.finditer(text, start, stop):
+    # A single complete grapheme can span many source offsets and still occupy
+    # one cell. Bound the number of matches examined so its suffix stays visible.
+    for match in islice(_GRAPHEME.finditer(text, start, stop), _PREFIX_LIMIT):
         offset = match.end() - start
-        if offset > _PREFIX_LIMIT:
-            return None
         if right_edge is None and caret is not None and offset > caret:
             # The focused window can scroll as far right as the projected caret.
             right_edge = columns[-1] + right
@@ -147,8 +149,11 @@ def _bounded_projection(
         offsets.append(offset)
         display.append(unit)
         columns.append(columns[-1] + _unit_cells(unit, joined_emoji))
-        if right_edge is not None and columns[-1] > right_edge:
-            return tuple(offsets), tuple(display), tuple(columns)
+        if right_edge is not None and columns[-1] > right_edge and offset >= selection_end:
+            break
+    else:
+        if offsets[-1] != stop - start:
+            return None
     return tuple(offsets), tuple(display), tuple(columns)
 
 
@@ -360,10 +365,12 @@ class TextInput:
         if width < 1 or height < 1:
             raise ValueError("input viewport dimensions must be positive")
         lines = self._indexed_lines()
+        current = self.line_index()
         self._cache_limit = min(height, len(lines)) + _OFFSCREEN_CACHED_LINES
+        if len(self._projected) > self._cache_limit and current in self._projected:
+            self._projected.move_to_end(current)
         while len(self._projected) > self._cache_limit:
             self._projected.popitem(last=False)
-        current = self.line_index()
         self._first_line = min(max(0, self._first_line, current - height + 1), current)
         number_width = len(str(len(lines)))
         prefix_width = number_width + 2 if line_numbers and width >= max(10, number_width + 3) else 0
@@ -376,7 +383,7 @@ class TextInput:
         start, _, ending = lines[current]
         source_cursor = self.cursor - start
         offsets, units, columns = self._display_projection(
-            current, content_width, source_cursor, joined_emoji, allow_prefix=selection is None,
+            current, content_width, source_cursor, selection, joined_emoji,
         )
         markers = _selection_markers(offsets, start, ending, selection)
         visible, cursor_column = self._focused_row(
@@ -389,7 +396,7 @@ class TextInput:
             else:
                 start, _, ending = lines[index]
                 offsets, units, columns = self._display_projection(
-                    index, self._horizontal + content_width, None, joined_emoji, allow_prefix=selection is None,
+                    index, self._horizontal + content_width, None, selection, joined_emoji,
                 )
                 markers = _selection_markers(offsets, start, ending, selection)
                 row = _visible_row(units, columns, markers, self._horizontal, content_width)
@@ -465,16 +472,22 @@ class TextInput:
         return bisect_right(self._starts, position) - 1
 
     def _display_projection(
-        self, line: int, right: int, caret: int | None, joined_emoji: bool, *, allow_prefix: bool,
+        self, line: int, right: int, caret: int | None,
+        selection: tuple[int, int] | None, joined_emoji: bool,
     ) -> _DisplayProjection:
-        start, stop, _ = self._indexed_lines()[line]
+        start, stop, ending = self._indexed_lines()[line]
         if (
-            allow_prefix and line not in self._projected and stop - start > _PREFIX_LIMIT
+            line not in self._projected and stop - start > _PREFIX_LIMIT
             and right <= _EARLY_LIMIT and (caret is None or caret <= _EARLY_LIMIT)
         ):
-            bounded = _bounded_projection(self._text, start, stop, right, caret, joined_emoji)
-            if bounded is not None:
-                return bounded
+            selection_end: int | None = 0
+            if selection is not None and selection[0] < stop + len(ending) and selection[1] > start:
+                first, last = selection
+                selection_end = last - start if start <= first and last <= stop else None
+            if selection_end is not None and selection_end <= _EARLY_LIMIT:
+                bounded = _bounded_projection(self._text, start, stop, right, caret, selection_end, joined_emoji)
+                if bounded is not None:
+                    return bounded
         projection = self._projection(line)
         units, columns = projection.cells(joined_emoji)
         return projection.offsets, units, columns
