@@ -24,6 +24,11 @@ Use `joined_emoji=True` for a terminal that displays a joined emoji sequence
 as a single glyph. Give the same setting to `editor_display_width` when
 measuring those rows. Cursor placement is an independent option.
 
+For terminal hosts that may reject a proposed frame, capture
+`field.viewport_state()` before rendering. Use `field.restore_viewport(state)`
+to restore the accepted scroll position. Source text and selection stay with
+the field.
+
 `edit_line`, `input_text_units` and `project_input_text` provide the Story
 shell's existing single-line behavior for callers that store immutable input
 state. This includes its control escaping and cursor alignment.

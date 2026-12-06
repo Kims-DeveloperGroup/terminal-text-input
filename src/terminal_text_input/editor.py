@@ -7,6 +7,7 @@ import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from itertools import islice
 
 import regex
 
@@ -21,6 +22,8 @@ _MARKS = {"Mn", "Mc", "Me", "Cf"}
 _CONTROLS = {"Cc", "Cf", "Cs"}
 _VERTICAL_STEP = {"up": -1, "down": 1, "page_up": -1, "page_down": 1}
 _OFFSCREEN_CACHED_LINES = 64
+_EARLY_LIMIT = 1024
+_PREFIX_LIMIT = 4096
 
 
 def document_line_count(text: str) -> int:
@@ -93,12 +96,65 @@ def _printable(grapheme: str) -> str:
     )
 
 
+def _unit_cells(unit: str, joined_emoji: bool) -> int:
+    if unit == "    ":
+        return 4
+    if "�" in unit:
+        # Replacing a control can split a source cluster into several display clusters.
+        return editor_display_width(unit, joined_emoji=joined_emoji)
+    return _width(unit, joined_emoji)
+
+
 @dataclass(frozen=True, slots=True)
 class TextInputView:
     """Display rows and an optional zero-based hardware cursor within them."""
 
     rows: tuple[str, ...]
     cursor: tuple[int, int] | None
+
+
+@dataclass(frozen=True, slots=True)
+class TextInputViewport:
+    """The scroll positions and content width of a text field's viewport."""
+
+    first_line: int
+    horizontal: int
+    content_width: int
+
+    def __post_init__(self) -> None:
+        if any(type(value) is not int or value < 0 for value in (self.first_line, self.horizontal, self.content_width)):
+            raise ValueError("viewport values must be nonnegative integers")
+
+
+_DisplayProjection = tuple[tuple[int, ...], tuple[str, ...], tuple[int, ...]]
+
+
+def _bounded_projection(
+    text: str, start: int, stop: int, right: int, caret: int | None,
+    selection_end: int, joined_emoji: bool,
+) -> _DisplayProjection | None:
+    """Project complete source graphemes through the first off-screen glyph."""
+    offsets = [0]
+    display: list[str] = []
+    columns = [0]
+    right_edge = right if caret is None else None
+    # A single complete grapheme can span many source offsets and still occupy
+    # one cell. Bound the number of matches examined so its suffix stays visible.
+    for match in islice(_GRAPHEME.finditer(text, start, stop), _PREFIX_LIMIT):
+        offset = match.end() - start
+        if right_edge is None and caret is not None and offset > caret:
+            # The focused window can scroll as far right as the projected caret.
+            right_edge = columns[-1] + right
+        unit = _printable(match.group())
+        offsets.append(offset)
+        display.append(unit)
+        columns.append(columns[-1] + _unit_cells(unit, joined_emoji))
+        if right_edge is not None and columns[-1] > right_edge and offset >= selection_end:
+            break
+    else:
+        if offsets[-1] != stop - start:
+            return None
+    return tuple(offsets), tuple(display), tuple(columns)
 
 
 @dataclass(slots=True)
@@ -120,14 +176,7 @@ class _LineProjection:
         if joined_emoji not in self.widths:
             columns = [0]
             for unit in self.display:
-                if unit == "    ":
-                    cells = 4
-                elif "�" in unit:
-                    # Replacing a control can split a source cluster into several display clusters.
-                    cells = editor_display_width(unit, joined_emoji=joined_emoji)
-                else:
-                    cells = _width(unit, joined_emoji)
-                columns.append(columns[-1] + cells)
+                columns.append(columns[-1] + _unit_cells(unit, joined_emoji))
             self.widths[joined_emoji] = tuple(columns)
         return self.display, self.widths[joined_emoji]
 
@@ -237,6 +286,18 @@ class TextInput:
     def line_index(self) -> int:
         return self._line_at(self.cursor)
 
+    def viewport_state(self) -> TextInputViewport:
+        """Capture the visual state before attempting a presentation."""
+        return TextInputViewport(self._first_line, self._horizontal, self._content_width)
+
+    def restore_viewport(self, state: TextInputViewport) -> None:
+        """Restore scrolling after an undisplayed frame while retaining text and edits."""
+        if type(state) is not TextInputViewport:
+            raise TypeError("restore_viewport requires a TextInputViewport")
+        self._first_line = state.first_line
+        self._horizontal = state.horizontal
+        self._content_width = state.content_width
+
     def replace_selection(self, value: str) -> None:
         self._validate_text(value)
         start, end = self.selection or (self.cursor, self.cursor)
@@ -304,8 +365,12 @@ class TextInput:
         if width < 1 or height < 1:
             raise ValueError("input viewport dimensions must be positive")
         lines = self._indexed_lines()
-        self._cache_limit = min(height, len(lines)) + _OFFSCREEN_CACHED_LINES
         current = self.line_index()
+        self._cache_limit = min(height, len(lines)) + _OFFSCREEN_CACHED_LINES
+        if len(self._projected) > self._cache_limit and current in self._projected:
+            self._projected.move_to_end(current)
+        while len(self._projected) > self._cache_limit:
+            self._projected.popitem(last=False)
         self._first_line = min(max(0, self._first_line, current - height + 1), current)
         number_width = len(str(len(lines)))
         prefix_width = number_width + 2 if line_numbers and width >= max(10, number_width + 3) else 0
@@ -316,11 +381,13 @@ class TextInput:
         selection = self.selection
 
         start, _, ending = lines[current]
-        focused = self._projection(current)
-        units, columns = focused.cells(joined_emoji)
-        markers = _selection_markers(focused.offsets, start, ending, selection)
+        source_cursor = self.cursor - start
+        offsets, units, columns = self._display_projection(
+            current, content_width, source_cursor, selection, joined_emoji,
+        )
+        markers = _selection_markers(offsets, start, ending, selection)
         visible, cursor_column = self._focused_row(
-            focused.offsets, units, columns, markers, self.cursor - start, content_width, native_caret,
+            offsets, units, columns, markers, source_cursor, content_width, native_caret,
         )
         frame = []
         for index in range(self._first_line, min(len(lines), self._first_line + height)):
@@ -328,9 +395,10 @@ class TextInput:
                 row = visible
             else:
                 start, _, ending = lines[index]
-                projection = self._projection(index)
-                units, columns = projection.cells(joined_emoji)
-                markers = _selection_markers(projection.offsets, start, ending, selection)
+                offsets, units, columns = self._display_projection(
+                    index, self._horizontal + content_width, None, selection, joined_emoji,
+                )
+                markers = _selection_markers(offsets, start, ending, selection)
                 row = _visible_row(units, columns, markers, self._horizontal, content_width)
             prefix = f"{index + 1:>{number_width}} {'>' if index == current else ' '}" if prefix_width else ""
             frame.append(prefix + row)
@@ -403,6 +471,27 @@ class TextInput:
         self._indexed_lines()
         return bisect_right(self._starts, position) - 1
 
+    def _display_projection(
+        self, line: int, right: int, caret: int | None,
+        selection: tuple[int, int] | None, joined_emoji: bool,
+    ) -> _DisplayProjection:
+        start, stop, ending = self._indexed_lines()[line]
+        if (
+            line not in self._projected and stop - start > _PREFIX_LIMIT
+            and right <= _EARLY_LIMIT and (caret is None or caret <= _EARLY_LIMIT)
+        ):
+            selection_end: int | None = 0
+            if selection is not None and selection[0] < stop + len(ending) and selection[1] > start:
+                first, last = selection
+                selection_end = last - start if start <= first and last <= stop else None
+            if selection_end is not None and selection_end <= _EARLY_LIMIT:
+                bounded = _bounded_projection(self._text, start, stop, right, caret, selection_end, joined_emoji)
+                if bounded is not None:
+                    return bounded
+        projection = self._projection(line)
+        units, columns = projection.cells(joined_emoji)
+        return projection.offsets, units, columns
+
     def _projection(self, line: int) -> _LineProjection:
         projection = self._projected.get(line)
         if projection is None:
@@ -411,7 +500,7 @@ class TextInput:
             self._projected[line] = projection
         else:
             self._projected.move_to_end(line)
-        while len(self._projected) > self._cache_limit:
+        if len(self._projected) > self._cache_limit:
             self._projected.popitem(last=False)
         return projection
 
@@ -426,6 +515,10 @@ class TextInput:
         start, end, _ = self._indexed_lines()[line]
         if position in {start, end} or self._text[position - 1:position + 1].isascii():
             return position
+        if line not in self._projected and end - start > _PREFIX_LIMIT and position - start <= _EARLY_LIMIT:
+            for match in _GRAPHEME.finditer(self._text, start, end):
+                if match.end() >= position:
+                    return match.end() if delta > 0 or match.end() == position else match.start()
         offsets = self._projection(line).offsets
         relative = position - start
         index = bisect_left(offsets, relative) if delta > 0 else bisect_right(offsets, relative) - 1
