@@ -1,6 +1,6 @@
 import unittest
 from unicodedata import east_asian_width
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from terminal_text_input import (
     TextInput,
@@ -206,3 +206,78 @@ class EditorTextInputTests(unittest.TestCase):
         editor.move("down")
         editor.move("down")
         self.assertEqual(editor.cursor, 8)
+
+    def test_first_view_of_five_mebibyte_line_has_bounded_grapheme_work(self) -> None:
+        visible_source = "한e\u0301👩\u200d🚀끝abcdefghij"
+        source = visible_source + "x" * (5 * 1024 * 1024 - len(visible_source.encode("utf-8")))
+        editor = TextInput(source, multiline=False)
+        grapheme_pattern = editor_module._GRAPHEME
+        examined = 0
+
+        def count(match):
+            nonlocal examined
+            if match is not None:
+                examined += 1
+                self.assertLessEqual(examined, 4096, "early editing scanned beyond the viewport")
+            return match
+
+        def finditer(*args, **kwargs):
+            for match in grapheme_pattern.finditer(*args, **kwargs):
+                yield count(match)
+
+        instrumented = Mock(wraps=grapheme_pattern)
+        instrumented.finditer.side_effect = finditer
+        instrumented.match.side_effect = lambda *args, **kwargs: count(grapheme_pattern.match(*args, **kwargs))
+        with patch.object(editor_module, "_GRAPHEME", instrumented):
+            frame = editor.render(19, 1, native_caret=True, joined_emoji=True)
+            editor.move("right")
+            after_move = editor.render(19, 1, native_caret=True, joined_emoji=True)
+
+        self.assertGreater(examined, 0)
+        self.assertEqual((frame.rows, frame.cursor), (("\u3000한e\u0301👩\u200d🚀끝abcdefghij",), (0, 0)))
+        self.assertEqual((after_move.rows, after_move.cursor), (("한\u3000e\u0301👩\u200d🚀끝abcdefghij",), (0, 2)))
+        self.assertEqual((editor.text, editor.cursor), (source, 3))
+
+    def test_late_view_preserves_grapheme_boundaries_and_the_next_suffix(self) -> None:
+        prefix = "x" * 9000
+        cluster_prefix = "한e\u0301👩\u200d🚀"
+        source = prefix + cluster_prefix + "다라끝Z"
+        editor = TextInput(source)
+        editor.render(11, 1, native_caret=True, joined_emoji=True)
+        editor.cursor = len(prefix)
+        for _ in range(3):
+            editor.move("right")
+        caret = len(prefix + cluster_prefix)
+        self.assertEqual(editor.cursor, caret)
+        frame = editor.render(11, 1, native_caret=True, joined_emoji=True)
+        self.assertEqual((frame.rows, frame.cursor), (("xx한e\u0301👩\u200d🚀\u3000다",), (0, 7)))
+
+        editor.move("right")
+        self.assertEqual(editor.cursor, caret + 2)
+        editor.delete(backwards=True)
+        self.assertEqual((editor.text, editor.cursor), (prefix + cluster_prefix + "라끝Z", caret))
+        updated = editor.render(11, 1, native_caret=True, joined_emoji=True)
+        self.assertEqual((updated.rows, updated.cursor), (("xx한e\u0301👩\u200d🚀\u3000라",), (0, 7)))
+
+    def test_restore_viewport_discards_scroll_changes_from_a_rejected_render(self) -> None:
+        from terminal_text_input import TextInputViewport
+
+        source = "윗줄\n" + "x" * 30 + "가나다라\n아랫줄"
+        offset = len("윗줄\n" + "x" * 30 + "가나")
+        editor = TextInput(source, offset)
+        reference = TextInput(source, offset)
+        for field in (editor, reference):
+            field.render(20, 3, native_caret=True, line_numbers=True)
+        viewport = editor.viewport_state()
+        self.assertIsInstance(viewport, TextInputViewport)
+
+        editor.render(8, 1, native_caret=True, line_numbers=True)
+        self.assertNotEqual(editor.viewport_state(), viewport)
+        editor.restore_viewport(viewport)
+        self.assertEqual(editor.viewport_state(), viewport)
+
+        accepted = editor.render(24, 3, native_caret=True, line_numbers=True)
+        expected = reference.render(24, 3, native_caret=True, line_numbers=True)
+        self.assertEqual(accepted, expected)
+        self.assertEqual(editor.viewport_state(), reference.viewport_state())
+        self.assertEqual((editor.text, editor.cursor, editor.selection), (source, offset, None))
