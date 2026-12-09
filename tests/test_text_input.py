@@ -1,5 +1,4 @@
 import unittest
-from unicodedata import east_asian_width
 from unittest.mock import Mock, patch
 
 from terminal_text_input import (
@@ -32,8 +31,9 @@ class ShellTextInputTests(unittest.TestCase):
             [source[unit.start:unit.end] for unit in units],
             ["A", "한", "가", "ㄱ", "ㅏ", "e\u0301"],
         )
-        self.assertEqual(project_input_text(source, 0, caret_slot=True), ("\u3000A한가ㄱㅏe\u0301", 0))
-        self.assertEqual(project_input_text(source, 2, caret_slot=True), ("A한\u3000가ㄱㅏe\u0301", 2))
+        self.assertEqual(project_input_text("ab", 1, caret_slot=True), ("a b", 1))
+        self.assertEqual(project_input_text(source, 0, caret_slot=True), (" A한가ㄱㅏe\u0301", 0))
+        self.assertEqual(project_input_text(source, 2, caret_slot=True), ("A한 가ㄱㅏe\u0301", 2))
         self.assertEqual(project_input_text(source, 4), ("A한가ㄱㅏe\u0301", 2))
         self.assertEqual(project_input_text(source, len(source), caret_slot=True), ("A한가ㄱㅏe\u0301", 7))
 
@@ -53,8 +53,8 @@ class ShellTextInputTests(unittest.TestCase):
     def test_shell_projection_escapes_controls_and_maps_escaped_offsets(self) -> None:
         source = "가\x1b[31m\n\u2028\u200d나"
         display, offset = project_input_text(source, len(source) - 1, caret_slot=True)
-        self.assertEqual(display, "가\\x1b[31m\\x0a\\u2028\\u200d\u3000나")
-        self.assertEqual(display[offset:], "\u3000나")
+        self.assertEqual(display, "가\\x1b[31m\\x0a\\u2028\\u200d 나")
+        self.assertEqual(display[offset:], " 나")
         self.assertEqual(edit_line(source, len(source), "left"), (source, len(source) - 1))
 
 
@@ -104,15 +104,18 @@ class EditorTextInputTests(unittest.TestCase):
         self.assertEqual((editor.text, editor.cursor), ("", 0))
 
     def test_single_line_input_places_native_caret_before_a_display_only_slot(self) -> None:
+        ascii_view = TextInput("ab", 1).render(3, 1, native_caret=True)
+        self.assertEqual((ascii_view.rows, ascii_view.cursor), (("a b",), (0, 1)))
+
         source = "가나다라"
         editor = TextInput(source, multiline=False)
         first = editor.render(12, 1, native_caret=True)
-        self.assertEqual((first.rows, first.cursor), (("\u3000가나다라",), (0, 0)))
+        self.assertEqual((first.rows, first.cursor), ((" 가나다라",), (0, 0)))
 
         editor.move("right")
         editor.move("right")
         middle = editor.render(12, 1, native_caret=True)
-        self.assertEqual((middle.rows, middle.cursor), (("가나\u3000다라",), (0, 4)))
+        self.assertEqual((middle.rows, middle.cursor), (("가나 다라",), (0, 4)))
         self.assertEqual(editor.render(12, 1).rows, ("가나▏다라",))
         self.assertEqual((editor.text, editor.cursor), (source, 2))
 
@@ -132,26 +135,24 @@ class EditorTextInputTests(unittest.TestCase):
         narrow = editor.render(1, 1, native_caret=True)
         self.assertEqual(len(narrow.rows), 1)
         self.assertEqual(narrow.cursor, (0, 0))
-        self.assertNotIn("\u3000", narrow.rows[0])
+        self.assertEqual(narrow.rows, (" ",))
 
         wider = editor.render(16, 3, native_caret=True, line_numbers=True)
         position = wider.cursor
         assert position is not None
         row, column = position
-        prefix, slot, suffix = wider.rows[row].partition("\u3000")
-        self.assertEqual((slot, suffix), ("\u3000", "다라"))
-        self.assertTrue(prefix.startswith("2 >"))
-        self.assertEqual(column, sum(2 if east_asian_width(character) in "WF" else 1 for character in prefix))
+        self.assertEqual(wider.rows[row], "2 >가나 다라")
+        self.assertEqual(column, editor_display_width("2 >가나"))
         self.assertEqual((editor.text, editor.cursor, editor.line_index()), (source, 5, 1))
 
     def test_visible_replacements_and_unpaired_modifiers_occupy_separate_cells(self) -> None:
         source = "가\u200c"
         editor = TextInput(source)
-        narrow = editor.render(4, 1, native_caret=True)
-        self.assertEqual((narrow.rows, narrow.cursor), (("\u3000",), (0, 0)))
-        wider = editor.render(5, 1, native_caret=True)
-        self.assertEqual((wider.rows, wider.cursor), (("\u3000가�",), (0, 0)))
-        self.assertEqual(editor_display_width(wider.rows[0]), 5)
+        narrow = editor.render(3, 1, native_caret=True)
+        self.assertEqual((narrow.rows, narrow.cursor), ((" ",), (0, 0)))
+        wider = editor.render(4, 1, native_caret=True)
+        self.assertEqual((wider.rows, wider.cursor), ((" 가�",), (0, 0)))
+        self.assertEqual(editor_display_width(wider.rows[0]), 4)
         editor.move("right")
         end = editor.render(5, 1, native_caret=True)
         self.assertEqual((end.rows, end.cursor), (("가�",), (0, 3)))
@@ -234,8 +235,8 @@ class EditorTextInputTests(unittest.TestCase):
             after_move = editor.render(19, 1, native_caret=True, joined_emoji=True)
 
         self.assertGreater(examined, 0)
-        self.assertEqual((frame.rows, frame.cursor), (("\u3000한e\u0301👩\u200d🚀끝abcdefghij",), (0, 0)))
-        self.assertEqual((after_move.rows, after_move.cursor), (("한\u3000e\u0301👩\u200d🚀끝abcdefghij",), (0, 2)))
+        self.assertEqual((frame.rows, frame.cursor), ((" 한e\u0301👩\u200d🚀끝abcdefghijx",), (0, 0)))
+        self.assertEqual((after_move.rows, after_move.cursor), (("한 e\u0301👩\u200d🚀끝abcdefghijx",), (0, 2)))
         self.assertEqual((editor.text, editor.cursor), (source, 3))
 
     def test_late_view_preserves_grapheme_boundaries_and_the_next_suffix(self) -> None:
@@ -250,26 +251,26 @@ class EditorTextInputTests(unittest.TestCase):
         caret = len(prefix + cluster_prefix)
         self.assertEqual(editor.cursor, caret)
         frame = editor.render(11, 1, native_caret=True, joined_emoji=True)
-        self.assertEqual((frame.rows, frame.cursor), (("xx한e\u0301👩\u200d🚀\u3000다",), (0, 7)))
+        self.assertEqual((frame.rows, frame.cursor), (("xxx한e\u0301👩\u200d🚀 다",), (0, 8)))
 
         editor.move("right")
         self.assertEqual(editor.cursor, caret + 2)
         editor.delete(backwards=True)
         self.assertEqual((editor.text, editor.cursor), (prefix + cluster_prefix + "라끝Z", caret))
         updated = editor.render(11, 1, native_caret=True, joined_emoji=True)
-        self.assertEqual((updated.rows, updated.cursor), (("xx한e\u0301👩\u200d🚀\u3000라",), (0, 7)))
+        self.assertEqual((updated.rows, updated.cursor), (("xxx한e\u0301👩\u200d🚀 라",), (0, 8)))
 
     def test_early_selection_keeps_bounded_projection_and_exact_markers(self) -> None:
         editor = TextInput("한가나다" + "x" * 9000)
         editor.move("right", selecting=True)
         with patch.object(editor_module, "_LineProjection", wraps=editor_module._LineProjection) as projection:
             frame = editor.render(9, 1, native_caret=True)
-            self.assertEqual((frame.rows, frame.cursor), (("⟦한⟧\u3000가",), (0, 4)))
+            self.assertEqual((frame.rows, frame.cursor), (("⟦한⟧ 가나",), (0, 4)))
             self.assertEqual(editor.selection, (0, 3))
             editor.cursor = 0
             editor.anchor = 200
             frame = editor.render(9, 1, native_caret=True)
-            self.assertEqual((frame.rows, frame.cursor), (("⟦\u3000한가나",), (0, 1)))
+            self.assertEqual((frame.rows, frame.cursor), (("⟦ 한가나",), (0, 1)))
             self.assertEqual(editor.selection, (0, 200))
             projection.assert_not_called()
 
@@ -278,7 +279,7 @@ class EditorTextInputTests(unittest.TestCase):
         editor = TextInput(grapheme + "abcdef" + "x" * 9000)
         with patch.object(editor_module, "_LineProjection", wraps=editor_module._LineProjection) as projection:
             frame = editor.render(8, 1, native_caret=True)
-            self.assertEqual((frame.rows, frame.cursor), (("\u3000" + grapheme + "abcde",), (0, 0)))
+            self.assertEqual((frame.rows, frame.cursor), ((" " + grapheme + "abcdef",), (0, 0)))
             projection.assert_not_called()
 
     def test_shrinking_tall_view_keeps_the_focused_long_line_cached(self) -> None:
