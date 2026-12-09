@@ -417,14 +417,13 @@ class TextInput:
         )
         preceding, following = markers[:before_count], markers[before_count:]
         caret = columns[index] + sum(marker.cells for marker in preceding)
-        reserve = min(width, 2) if native_caret else 1
+        reserve = 1
         has_suffix = index < len(units) or bool(following)
         if native_caret and has_suffix:
             immediate = following[0].cells if following and following[0].index == index else columns[index + 1] - columns[index]
             if reserve + immediate <= width:
                 reserve += immediate
-            if width >= 2:
-                markers = (*preceding, _RowMarker(index, "\u3000", 2), *following)
+            markers = (*preceding, _RowMarker(index, " "), *following)
         elif not native_caret:
             markers = (*preceding, _RowMarker(index, "▏"), *following)
         keep_marker = bool(width > reserve and preceding and preceding[-1].index == index)

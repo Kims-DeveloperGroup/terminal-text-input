@@ -99,7 +99,7 @@ def _align_input_cursor(text: str, cursor: int) -> int:
 def project_input_text(text: str, cursor: int, *, caret_slot: bool = False) -> tuple[str, int]:
     """Map the original cursor, optionally reserving display-only insertion room.
 
-    The two-cell slot precedes a nonempty suffix and does not represent native
+    The one-cell slot precedes a nonempty suffix and does not represent native
     composition state or become part of the caller's text or cursor offsets.
     """
 
@@ -116,9 +116,7 @@ def project_input_text(text: str, cursor: int, *, caret_slot: bool = False) -> t
     display = "".join(parts)
     projected_cursor = offset if projected_cursor is None else projected_cursor
     if caret_slot and projected_cursor < len(display):
-        # One atomic fullwidth blank keeps the next source glyph beyond a
-        # two-cell composition area without inventing characters in the buffer.
-        display = display[:projected_cursor] + "\u3000" + display[projected_cursor:]
+        display = display[:projected_cursor] + " " + display[projected_cursor:]
     return display, projected_cursor
 
 
